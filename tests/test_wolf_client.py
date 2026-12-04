@@ -407,6 +407,44 @@ async def test_fetch_system_list():
     assert url.endswith("api/portal/GetSystemList")
 
 
+async def test_fetch_system_list_recovers_after_auth_connection_error():
+    # This is the startup call used by Home Assistant. A failed initial login
+    # must surface as a request error and allow the caller to retry later.
+    http = AsyncMock(spec=httpx.AsyncClient)
+    error = httpx.ConnectError("[Errno -3] Try again")
+    http.get.side_effect = [
+        error,
+        httpx.Response(
+            200,
+            text='<input name="__RequestVerificationToken" value="test-token">',
+            request=httpx.Request("GET", "https://example.test/Account/Login"),
+        ),
+    ]
+    http.post.side_effect = [
+        httpx.Response(200, request=httpx.Request("GET", "https://example.test/?code=test-code")),
+        ok({"access_token": "test-access-token", "expires_in": 3600}),
+        ok({"BrowserSessionId": 17}),
+    ]
+    http.request.return_value = ok([{"Id": 5, "GatewayId": 7, "Name": "Home"}])
+    wc = WolfClient("user", "password", client=http)
+
+    with pytest.raises(httpx.RequestError) as exc_info:
+        await wc.fetch_system_list()
+
+    assert exc_info.value is error
+    assert wc.tokens is None
+    assert wc.session_id is None
+    http.get.assert_awaited_once()
+    http.post.assert_not_awaited()
+    http.request.assert_not_awaited()
+
+    devices = await wc.fetch_system_list()
+
+    assert [(device.id, device.gateway, device.name) for device in devices] == [(5, 7, "Home")]
+    assert wc.tokens.access_token == "test-access-token"
+    assert wc.session_id == 17
+
+
 async def test_fetch_system_list_captures_system_share_id():
     # shared/foreign systems carry a SystemShareId that must be retained
     wc, _ = make_authorized_client(

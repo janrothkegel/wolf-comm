@@ -120,7 +120,9 @@ class TokenAuth:
                 )
 
                 _LOGGER.debug('Code response: %s', r.content)
-                code = r.url.params['code']
+                code = r.url.params.get('code')
+                if not code:
+                    raise InvalidAuth
 
                 headers = {
                     "Cache-control": "no-cache",
@@ -161,7 +163,9 @@ class TokenAuth:
             raise
         except Exception as e:
             _LOGGER.error('An error occurred: %s', e)
-            raise InvalidAuth from e
+            # Preserve transport failures, including those from injected
+            # clients, so callers can distinguish them from invalid credentials.
+            raise
 
 
 class InvalidAuth(Exception):
