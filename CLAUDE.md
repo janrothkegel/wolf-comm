@@ -100,7 +100,7 @@ against the IdentityServer at `/idsrv`:
    page has two forms each carrying the same per-response token, so the first match is taken).
 3. `POST /idsrv/Account/Login` with `Input.Username`, `Input.Password`, the verification token,
    `follow_redirects=True`; the authorization `code` is read out of the final redirect URL
-   (`r.url.params['code']`).
+   (`r.url.params.get('code')`); a missing/empty code raises `InvalidAuth`.
 4. `POST /idsrv/connect/token` with `grant_type=authorization_code` + `code_verifier` →
    `{access_token, expires_in}`.
 
@@ -110,9 +110,10 @@ against the IdentityServer at `/idsrv`:
 - **`Tokens`** stores `access_token` and a computed `expire_date`; `is_expired()` compares to now.
 - **`TokenAuth.__init__` rejects passwords longer than 30 chars** → `PasswordToLong`. The Wolf
   servers silently reject longer passwords, hence the client-side guard.
-- Any failure inside `token()` is caught broadly and re-raised as **`InvalidAuth`** (chained via
-  `raise … from e`, so the root cause stays inspectable through `__cause__`; an `InvalidAuth`
-  raised inside the flow propagates unwrapped).
+- Network and unexpected failures inside `token()` are logged and propagate unchanged, so
+  consumers can distinguish transport failures (including those from injected HTTP clients)
+  from authentication failures and retry when appropriate. The library does not automatically
+  retry authentication. Explicitly raised **`InvalidAuth`** exceptions propagate unwrapped.
 - **A login page without a usable verification token raises `PortalUnavailable`** — covering a
   missing field, an empty `value=""`, and an empty/unparseable body (`_extract_verification_token`
   returns `None` for all three; importable from the package root: `from wolf_comm import
@@ -120,8 +121,8 @@ against the IdentityServer at `/idsrv`:
   rate-limiting/in maintenance — credentials were never submitted.
   Consumers should catch it *before* `InvalidAuth` and retry/back off instead of
   prompting for re-authentication; handlers that only catch `InvalidAuth` keep working.
-  A genuine credential failure takes a different path (token endpoint returns `"error"` in
-  its JSON) and raises plain `InvalidAuth`.
+  A rejected login (no authorization code) or a token endpoint response containing `"error"`
+  raises plain `InvalidAuth`.
 
 **Session lifecycle:**
 - `create_session(client, token)` → `POST /api/portal/CreateSession2` with a `Timestamp`

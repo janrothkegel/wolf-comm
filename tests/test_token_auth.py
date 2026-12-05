@@ -1,8 +1,11 @@
 """Tests for wolf_comm.token_auth."""
+import socket
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
+from wolf_comm import constants
 from wolf_comm.token_auth import (
     InvalidAuth,
     PasswordToLong,
@@ -118,17 +121,98 @@ def test_auth_exceptions_importable_from_package_root():
     )
 
 
-async def test_token_wraps_unexpected_errors_with_cause():
-    # Failures inside the OAuth flow surface as InvalidAuth, but the original
-    # exception must be preserved via the __cause__ chain for diagnosability.
+async def test_token_preserves_unexpected_errors():
+    # An unexpected failure must not be misreported as invalid credentials.
     auth = TokenAuth("user", "pass")
     client = AsyncMock()
-    client.get.side_effect = ConnectionError("dns failure")
+    error = RuntimeError("unexpected client failure")
+    client.get.side_effect = error
 
-    with pytest.raises(InvalidAuth) as exc_info:
+    with pytest.raises(RuntimeError) as exc_info:
         await auth.token(client)
 
-    assert isinstance(exc_info.value.__cause__, ConnectionError)
+    assert exc_info.value is error
+
+
+@pytest.mark.parametrize("failure_step", [0, 1, 2], ids=["login-page", "login-submit", "token"])
+@pytest.mark.parametrize(
+    "error_type",
+    [httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout, httpx.RemoteProtocolError],
+)
+async def test_token_preserves_request_errors(failure_step, error_type):
+    # Exercise every HTTP step with a real client. Consumers need the original
+    # request error (including its DNS cause) to select retry/backoff behavior.
+    error = None
+    requests = []
+    dns_error = socket.gaierror(socket.EAI_AGAIN, "Try again")
+
+    def handle(request):
+        nonlocal error
+        if request.url.path == "/signin-callback.html":
+            return httpx.Response(200)
+        step = len(requests)
+        requests.append(request)
+        if step == failure_step:
+            error = error_type("connection failed", request=request)
+            if error_type is httpx.ConnectError:
+                raise error from dns_error
+            raise error
+        if step == 0:
+            return httpx.Response(200, text=REALISTIC_LOGIN_HTML)
+        if step == 1:
+            return httpx.Response(
+                302, headers={"Location": constants.BASE_URL + "/signin-callback.html?code=test-code"}
+            )
+        pytest.fail("Expected a request error before completing authentication")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        with pytest.raises(error_type) as exc_info:
+            await TokenAuth("user", "pass").token(client)
+
+    assert exc_info.value is error
+    assert error.request is requests[-1]
+    assert len(requests) == failure_step + 1  # The library must not retry login itself.
+    if error_type is httpx.ConnectError:
+        assert error.__cause__ is dns_error
+
+
+@pytest.mark.parametrize("result", ["success", "login-rejected", "token-rejected"])
+async def test_token_authentication_result(result):
+    token_requests = 0
+
+    def handle(request):
+        nonlocal token_requests
+        if request.method == "GET" and request.url.path.endswith("/Account/Login"):
+            return httpx.Response(200, text=REALISTIC_LOGIN_HTML)
+        if request.method == "POST" and request.url.path.endswith("/Account/Login"):
+            if result == "login-rejected":
+                return httpx.Response(200, text=REALISTIC_LOGIN_HTML)
+            return httpx.Response(
+                302, headers={"Location": constants.BASE_URL + "/signin-callback.html?code=test-code"}
+            )
+        if request.url.path == "/signin-callback.html":
+            return httpx.Response(200)
+        assert request.url.path == "/idsrv/connect/token"
+        token_requests += 1
+        payload = (
+            {"error": "invalid_grant"}
+            if result == "token-rejected"
+            else {"access_token": "test-token", "expires_in": 3600}
+        )
+        return httpx.Response(200, json=payload)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        auth = TokenAuth("user", "pass")
+        if result != "success":
+            with pytest.raises(InvalidAuth) as exc_info:
+                await auth.token(client)
+            assert type(exc_info.value) is InvalidAuth
+            assert exc_info.value.__cause__ is None
+        else:
+            tokens = await auth.token(client)
+            assert tokens.access_token == "test-token"
+            assert not tokens.is_expired()
+    assert token_requests == (0 if result == "login-rejected" else 1)
 
 
 async def test_missing_token_raises_portal_unavailable():
