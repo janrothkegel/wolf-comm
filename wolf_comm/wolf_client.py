@@ -3,6 +3,7 @@ import datetime
 import json
 import logging
 import re
+from time import monotonic
 from typing import Union, Optional
 
 import httpx
@@ -19,11 +20,13 @@ from wolf_comm.helpers import bearer_header
 from wolf_comm.models import Temperature, Parameter, SimpleParameter, Device, Pressure, ListItemParameter, \
     PercentageParameter, Value, ListItem, HoursParameter, PowerParameter, EnergyParameter, EnergyWhParameter, \
     RPMParameter, FlowParameter, FrequencyParameter, DateParameter, TimeParameter, TimeProgramParameter
-from wolf_comm.token_auth import Tokens, TokenAuth
+from wolf_comm.token_auth import InvalidAuth, Tokens, TokenAuth
 
 _LOGGER = logging.getLogger(__name__)
 SPLIT = "---"
 RETRY_STATUS_CODES = {401, 500}
+INITIAL_LOGIN_DELAY = 5 * 60
+MAX_LOGIN_DELAY = 60 * 60
 
 
 class WolfClient:
@@ -74,6 +77,9 @@ class WolfClient:
 
         self.tokens = None
         self.token_auth = TokenAuth(username, password)
+        self._login_lock = asyncio.Lock()
+        self._login_retry_at = 0.0
+        self._login_delay = INITIAL_LOGIN_DELAY
         self.session_id = None
         self.last_access = None
         self.last_failed = False
@@ -115,10 +121,11 @@ class WolfClient:
             )
             _LOGGER.debug("Session ID: %s extended", self.session_id)
 
+        attempt_tokens = self.tokens
         resp = await self.__execute(self.__prepare_attempt(kwargs), kwargs, method, path)
         if resp.status_code in RETRY_STATUS_CODES:
             _LOGGER.info("Retrying failed request (status code %d)", resp.status_code)
-            await self.__authorize_and_session()
+            await self.__authorize_and_session(attempt_tokens)
             resp = await self.__execute(self.__prepare_attempt(kwargs), kwargs, method, path)
             if resp.status_code in RETRY_STATUS_CODES:
                 self.last_failed = True
@@ -136,12 +143,34 @@ class WolfClient:
             **dict(kwargs, headers=Headers(headers)),
         )
 
-    async def __authorize_and_session(self):
-        self.tokens = await self.token_auth.token(self.client)
-        self.session_id = await create_session(self.client, self.tokens.access_token)
-        self.last_session_refesh = datetime.datetime.now() + datetime.timedelta(
-            seconds=60
-        )
+    async def __authorize_and_session(self, rejected_tokens: Optional[Tokens] = None) -> None:
+        async with self._login_lock:
+            # Another request may have replaced the expired or rejected token.
+            if (
+                self.tokens is not None
+                and self.tokens is not rejected_tokens
+                and not self.tokens.is_expired()
+            ):
+                return
+
+            if monotonic() < self._login_retry_at:
+                raise FetchFailed("Login deferred after a failed authentication attempt")
+
+            try:
+                tokens = await self.token_auth.token(self.client)
+            except InvalidAuth:
+                # The identity service can block an IP after repeated logins.
+                # Leave scheduling to the caller rather than sleeping here.
+                self._login_retry_at = monotonic() + self._login_delay
+                self._login_delay = min(self._login_delay * 2, MAX_LOGIN_DELAY)
+                raise
+
+            session_id = await create_session(self.client, tokens.access_token)
+            self.tokens = tokens
+            self.session_id = session_id
+            self.last_session_refesh = datetime.datetime.now() + datetime.timedelta(seconds=60)
+            self._login_retry_at = 0.0
+            self._login_delay = INITIAL_LOGIN_DELAY
 
     # api/portal/GetSystemList
     async def fetch_system_list(self) -> list[Device]:
