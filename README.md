@@ -19,6 +19,13 @@ subclass of `InvalidAuth`) indicates a login page without a usable verification
 token. Other unexpected errors propagate unchanged instead of being wrapped as
 `InvalidAuth`.
 
+After an `InvalidAuth` (including `PortalUnavailable`), a `WolfClient` waits
+at least five minutes before allowing another login. Consecutive failures
+double this delay up to one hour. Calls that need a login during this time
+raise `FetchFailed` immediately. Calls that can use the existing session
+continue normally. A successful login and session creation reset the delay.
+Reuse the same client across polls to retain this protection.
+
 ### Parameter descriptions
 Parameters verified only for FGB-28 system.
 Other should work.

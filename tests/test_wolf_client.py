@@ -8,6 +8,7 @@ Sections:
   3. API methods against a mocked httpx client
   4. End-to-end mapping over the real parameters-examples/ fixtures
 """
+import asyncio
 import json
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -31,6 +32,7 @@ from wolf_comm.models import (
     Temperature,
     UnitParameter,
 )
+from wolf_comm.token_auth import InvalidAuth, PortalUnavailable, Tokens
 from wolf_comm.wolf_client import (
     FetchFailed,
     ParameterReadError,
@@ -445,6 +447,81 @@ async def test_fetch_system_list_recovers_after_auth_connection_error():
     assert wc.session_id == 17
 
 
+@pytest.mark.parametrize("failure", [InvalidAuth, PortalUnavailable])
+async def test_failed_logins_back_off_and_recover(monkeypatch, failure):
+    now = 0
+    monkeypatch.setattr("wolf_comm.wolf_client.monotonic", lambda: now)
+    http = AsyncMock(spec=httpx.AsyncClient)
+    wc = WolfClient("user", "password", client=http)
+    wc.token_auth.token = AsyncMock(side_effect=failure)
+
+    # Repeated polling must not submit another login until the delay expires.
+    for delay in (300, 600, 1200, 2400, 3600, 3600):
+        with pytest.raises(failure):
+            await wc.fetch_system_list()
+        attempts = wc.token_auth.token.await_count
+        now += delay - 1
+        with pytest.raises(FetchFailed):
+            await wc.fetch_system_list()
+        assert wc.token_auth.token.await_count == attempts
+        now += 1
+
+    http.request.assert_not_awaited()
+    wc.token_auth.token.side_effect = None
+    wc.token_auth.token.return_value = Tokens("fresh", 3600)
+    http.post.return_value = ok({"BrowserSessionId": 2})
+    http.request.return_value = ok([])
+    assert await wc.fetch_system_list() == []
+
+    # A successful session resets the next failure to the initial delay.
+    wc.tokens = None
+    wc.token_auth.token.side_effect = failure
+    with pytest.raises(failure):
+        await wc.fetch_system_list()
+    now += 300
+    with pytest.raises(failure):
+        await wc.fetch_system_list()
+
+
+@pytest.mark.parametrize("status", [401, 500])
+async def test_failed_reauth_limits_logins_but_allows_normal_requests(status):
+    rejected = httpx.Response(status, json={})
+    wc, http = make_authorized_client(rejected, rejected, ok([]))
+    wc.token_auth.token = AsyncMock(side_effect=InvalidAuth)
+
+    with pytest.raises(InvalidAuth):
+        await wc.fetch_system_list()
+    with pytest.raises(FetchFailed):
+        await wc.fetch_system_list()
+    assert await wc.fetch_system_list() == []
+    wc.token_auth.token.assert_awaited_once()
+    assert http.request.await_count == 3
+
+
+@pytest.mark.parametrize("expired", [True, False], ids=["expired", "rejected"])
+async def test_concurrent_requests_share_one_login(expired):
+    wc, http = make_authorized_client()
+    if expired:
+        wc.tokens = Tokens("expired", -1)
+
+    async def request(method, url, headers):
+        if headers["Authorization"] == "Bearer fresh":
+            return ok([])
+        return httpx.Response(401, json={})
+
+    http.request.side_effect = request
+
+    async def login(client):
+        await asyncio.sleep(0)
+        return Tokens("fresh", 3600)
+
+    wc.token_auth.token = AsyncMock(side_effect=login)
+    http.post.return_value = ok({"BrowserSessionId": 2})
+    await asyncio.gather(wc.fetch_system_list(), wc.fetch_system_list())
+    wc.token_auth.token.assert_awaited_once()
+    assert http.request.await_count == (2 if expired else 4)
+
+
 async def test_fetch_system_list_captures_system_share_id():
     # shared/foreign systems carry a SystemShareId that must be retained
     wc, _ = make_authorized_client(
@@ -632,18 +709,13 @@ async def test_request_retry_uses_fresh_token_after_reauth():
     # The retry must carry the token obtained by re-auth, not the stale one
     # from the failed attempt (regression test: the old header merge let the
     # stale Authorization win, so token-invalidation 401s could never recover).
-    from wolf_comm.token_auth import Tokens
-
     wc, http = make_authorized_client(
         httpx.Response(401, json={}),
         ok([{"Id": 1, "GatewayId": 2, "Name": "Home"}]),
     )
 
-    async def reauth():
-        wc.tokens = Tokens("fresh-token", 3600)
-        wc.session_id = 2
-
-    wc._WolfClient__authorize_and_session = AsyncMock(side_effect=reauth)
+    wc.token_auth.token = AsyncMock(return_value=Tokens("fresh-token", 3600))
+    http.post.return_value = ok({"BrowserSessionId": 2})
 
     await wc.fetch_system_list()
 
